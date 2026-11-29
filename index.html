@@ -325,7 +325,8 @@
     }
 
     .settings-actions button,
-    #reset-settings {
+    #reset-settings,
+    #download-fit {
       appearance: none;
       border: 1px solid var(--gold);
       background: transparent;
@@ -337,7 +338,32 @@
       cursor: pointer;
     }
 
-    .settings-actions button:hover { background: rgba(141, 103, 48, 0.08); }
+    .settings-actions button:hover,
+    #download-fit:hover { background: rgba(141, 103, 48, 0.08); }
+
+    #download-fit:disabled {
+      cursor: wait;
+      opacity: 0.6;
+    }
+
+    .export-actions {
+      display: none;
+      margin-top: 18px;
+    }
+
+    .export-actions.visible {
+      display: grid;
+      justify-items: start;
+      gap: 8px;
+    }
+
+    .export-note {
+      margin: 0;
+      color: var(--ink-soft);
+      font-size: 13px;
+    }
+
+    .export-note:empty { display: none; }
 
     @media (max-width: 720px) {
       .cards { grid-template-columns: 1fr; }
@@ -376,6 +402,10 @@
       <p class="message" id="message">Введите целые километры.</p>
       <div class="cards" id="cards"></div>
       <div class="totals" id="totals"></div>
+      <div class="export-actions" id="export-actions">
+        <button type="button" id="download-fit">Скачать FIT-файлы</button>
+        <p class="export-note" id="export-note"></p>
+      </div>
     </section>
 
     <section class="panel" id="panel-settings" role="tabpanel" hidden>
@@ -462,6 +492,9 @@
     const messageEl = document.getElementById("message");
     const cardsEl = document.getElementById("cards");
     const totalsEl = document.getElementById("totals");
+    const exportActions = document.getElementById("export-actions");
+    const exportNote = document.getElementById("export-note");
+    const downloadFitButton = document.getElementById("download-fit");
     const prefButtons = Array.from(document.querySelectorAll(".pref-group [data-pref]"));
     const paceInputs = {
       intervals: document.getElementById("pace-intervals"),
@@ -477,6 +510,7 @@
     };
 
     let preferredSegment = 2000;
+    let exportPayload = null;
 
     function ceilTo500(meters) {
       return Math.ceil(meters / 500) * 500;
@@ -891,6 +925,96 @@
       };
     }
 
+    function sundayTitleFor(week) {
+      const otherMeters = [
+        week.warm + week.intervals + week.warm,
+        week.warm + week.tempo + week.warm
+      ];
+      if (week.recoveryWed > 0) otherMeters.push(week.recoveryWed);
+      if (week.recoveryFri > 0) otherMeters.push(week.recoveryFri);
+      return otherMeters.some((meters) => meters > week.longRun) ? "Лёгкий" : "Длительная";
+    }
+
+    function paceBounds(text) {
+      const cleaned = String(text).replace(/\s+/g, "");
+      const parts = cleaned.split(/[–—-]/).filter(Boolean);
+      const values = parts.map(parseOnePace).filter((value) => value !== null);
+      if (!values.length) return null;
+      return { paceSlow: Math.max(...values), paceFast: Math.min(...values) };
+    }
+
+    function distanceStep(name, meters, intensity, paceText) {
+      const step = { name, duration: "distance", meters, intensity };
+      const bounds = paceBounds(paceText);
+      if (bounds) {
+        step.paceSlow = bounds.paceSlow;
+        step.paceFast = bounds.paceFast;
+      }
+      return step;
+    }
+
+    function restStep() {
+      return { name: "Отдых", duration: "time", seconds: 90, intensity: "rest" };
+    }
+
+    function intervalDistanceSteps(pack, paceText) {
+      const pieces = [];
+      for (const bit of intervalPieces(pack)) {
+        for (let index = 0; index < bit.count; index += 1) pieces.push(bit.meters);
+      }
+      const steps = [];
+      pieces.forEach((meters, index) => {
+        steps.push(distanceStep("Интервал", meters, "interval", paceText));
+        if (index < pieces.length - 1) steps.push(restStep());
+      });
+      return steps;
+    }
+
+    function workoutExport(week, pace) {
+      const warm = week.warm;
+      const sundayTitle = sundayTitleFor(week);
+      const workouts = [
+        {
+          file: "tue-intervals.fit",
+          name: "Вторник. Интервалы",
+          steps: [
+            distanceStep("Разминка", warm, "warmup", pace.easy),
+            ...intervalDistanceSteps(week.pack, pace.intervals),
+            distanceStep("Заминка", warm, "cooldown", pace.easy)
+          ]
+        }
+      ];
+      if (week.recoveryWed > 0) {
+        workouts.push({
+          file: "wed-easy.fit",
+          name: "Среда. Восстановительная",
+          steps: [distanceStep("Восстановительная", week.recoveryWed, "active", pace.easy)]
+        });
+      }
+      workouts.push({
+        file: "thu-tempo.fit",
+        name: "Четверг. Темповая",
+        steps: [
+          distanceStep("Разминка", warm, "warmup", pace.easy),
+          distanceStep("Темп", week.tempo, "interval", pace.tempo),
+          distanceStep("Заминка", warm, "cooldown", pace.easy)
+        ]
+      });
+      if (week.recoveryFri > 0) {
+        workouts.push({
+          file: "fri-easy.fit",
+          name: "Пятница. Восстановительная",
+          steps: [distanceStep("Восстановительная", week.recoveryFri, "active", pace.easy)]
+        });
+      }
+      workouts.push({
+        file: sundayTitle === "Длительная" ? "sun-long.fit" : "sun-easy.fit",
+        name: "Воскресенье. " + sundayTitle,
+        steps: [distanceStep(sundayTitle, week.longRun, "active", pace.long)]
+      });
+      return { km: week.km, workouts };
+    }
+
     function workoutViews(week, pace) {
       const warm = week.warm;
       const packBits = intervalPieces(week.pack);
@@ -912,15 +1036,9 @@
         secondsFor(week.tempo, pace.tempo) +
         secondsFor(warm, pace.easy);
       const sundaySeconds = secondsFor(week.longRun, pace.long);
-
       const tuesdayMeters = warm + week.intervals + warm;
       const thursdayMeters = warm + week.tempo + warm;
-      const otherMeters = [tuesdayMeters, thursdayMeters];
-      if (week.recoveryWed > 0) otherMeters.push(week.recoveryWed);
-      if (week.recoveryFri > 0) otherMeters.push(week.recoveryFri);
-      const sundayTitle = otherMeters.some((meters) => meters > week.longRun)
-        ? "Лёгкий"
-        : "Длительная";
+      const sundayTitle = sundayTitleFor(week);
 
       const views = [
         {
@@ -984,6 +1102,10 @@
     function clearPlan() {
       cardsEl.replaceChildren();
       totalsEl.replaceChildren();
+      exportPayload = null;
+      exportActions.classList.remove("visible");
+      exportNote.textContent = "";
+      downloadFitButton.disabled = false;
     }
 
     function showMessage(text, kind) {
@@ -1147,6 +1269,8 @@
         showMessage("", "");
       }
       views.forEach(addCard);
+      exportPayload = workoutExport(week, pace);
+      exportActions.classList.add("visible");
 
       const totalSeconds = views.reduce((sum, view) => sum + view.seconds, 0);
       addTotalRow("Интенсивная работа", formatPercent(week.intensity, week.total), "intense");
@@ -1243,6 +1367,35 @@
     for (const input of Object.values(ruleInputs)) {
       input.addEventListener("input", saveSettings);
     }
+    downloadFitButton.addEventListener("click", async () => {
+      if (!exportPayload) return;
+      exportNote.textContent = "";
+      downloadFitButton.disabled = true;
+      try {
+        const response = await fetch("/export", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(exportPayload)
+        });
+        if (!response.ok) {
+          const detail = (await response.text()).trim();
+          exportNote.textContent = detail || "Запусти py serve.py и открой страницу с него.";
+          return;
+        }
+        const blob = await response.blob();
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = "week-" + exportPayload.km + ".zip";
+        link.click();
+        URL.revokeObjectURL(url);
+      } catch (err) {
+        exportNote.textContent = "Запусти py serve.py и открой страницу с него.";
+      } finally {
+        downloadFitButton.disabled = false;
+      }
+    });
+
     document.getElementById("reset-settings").addEventListener("click", () => {
       for (const key of Object.keys(DEFAULT_PACES)) {
         paceInputs[key].value = DEFAULT_PACES[key];
